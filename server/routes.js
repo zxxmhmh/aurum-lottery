@@ -64,6 +64,7 @@ export const MODES = [
 
 const MODE_MAP = new Map(MODES.map((m) => [m.key, m]));
 const MAX_RECORDS = 6000;
+const RECORD_ARCHIVE = path.join(ROOT, 'data', 'records-archive.jsonl');
 
 /* ------------------------------------------------------------------ utils */
 
@@ -254,7 +255,14 @@ function weightedPick(pool) {
 
 function pushRecord(record) {
   db.records.unshift(record);
-  if (db.records.length > MAX_RECORDS) db.records.length = MAX_RECORDS;
+  if (db.records.length > MAX_RECORDS) {
+    const overflow = db.records.splice(MAX_RECORDS);
+    try {
+      fs.appendFileSync(RECORD_ARCHIVE, overflow.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    } catch (err) {
+      console.error('[db] 记录归档失败:', err.message);
+    }
+  }
 }
 
 function recordPayload(activity, details) {
@@ -1315,9 +1323,16 @@ function summaryRateLimit(ip) {
 }
 
 function clientIp(ctx) {
-  return String(ctx.req.headers['x-forwarded-for'] || '').split(',')[0].trim()
-    || ctx.req.socket.remoteAddress
-    || 'local';
+  const peer = String(ctx.req.socket?.remoteAddress || '');
+  const peerIsProxy = /^(::1|::ffff:127\.|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(peer);
+  if (peerIsProxy) {
+    // nginx 会覆盖 X-Real-IP，可信；X-Forwarded-For 首段可伪造，不用
+    const real = String(ctx.req.headers['x-real-ip'] || '').trim();
+    if (real) return real;
+    const xff = String(ctx.req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (xff.length) return xff[xff.length - 1];
+  }
+  return peer || 'local';
 }
 
 /* ---- 前台页面开关（家长端 / 广告机 / 老师手机端） ---- */
@@ -1583,12 +1598,20 @@ def('POST', '/api/activities/:id/draw', async (ctx) => {
     prize = weightedPick(pool);
   }
 
-  if (participant && activity.participantLimit > 0 && activity.mode !== 'code') {
-    const used = db.records.filter(
-      (r) => r.activityId === activity.id && r.participant && r.participant.toLowerCase() === participant.toLowerCase(),
-    ).length;
-    if (used >= activity.participantLimit) {
-      throw new HttpError(409, `「${participant}」已达到每人 ${activity.participantLimit} 次的抽取上限`, 'participant_limit');
+  const perLimit = Number(activity.participantLimit) || 0;
+  if (perLimit > 0 && activity.mode !== 'code') {
+    const who = (winner && winner.name) || participant;
+    if (!who) {
+      if (activity.mode === 'probability') {
+        throw badRequest('这个活动限制了每人抽取次数，请先填写参与者姓名', 'participant_required');
+      }
+    } else {
+      const used = db.records.filter(
+        (r) => r.activityId === activity.id && r.participant && r.participant.toLowerCase() === String(who).toLowerCase(),
+      ).length;
+      if (used >= perLimit) {
+        throw new HttpError(409, `「${who}」已达到每人 ${perLimit} 次的抽取上限`, 'participant_limit');
+      }
     }
   }
 
