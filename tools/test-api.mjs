@@ -61,7 +61,7 @@ async function main() {
   ok('错误密码被拒绝', bad.status === 401, `got ${bad.status}`);
   const login = await admin.login('admin', 'admin123');
   ok('管理员登录成功', login.status === 200 && login.data.user.role === 'owner');
-  ok('登录返回全部权限', login.data.user.permissions.length === 9);
+  ok('登录返回全部权限', login.data.user.permissions.length === 10);
   const me = await admin.req('/auth/me');
   ok('会话可用', me.status === 200 && me.data.user.account === 'admin');
   const anon = new Client('anon');

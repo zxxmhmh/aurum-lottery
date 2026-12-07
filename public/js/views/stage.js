@@ -487,6 +487,25 @@ export async function renderStage(host, ctx) {
           phoneInput?.focus();
           return null;
         }
+        // 先向服务器核对手机号：不一致就不启动转盘（避免"转完了才报错"）
+        try {
+          const check = await api.get(
+            `/activities/${activity.id}/codes/${encodeURIComponent(code)}/lookup?phone=${encodeURIComponent(phone)}`,
+          );
+          if (check.used) {
+            toast('这枚码已经抽过了', 'err');
+            return null;
+          }
+          if (check.phoneMatched === false) {
+            toast('手机号与这枚码登记的不一致，请核对后再开奖', 'err');
+            phoneInput?.focus();
+            phoneInput?.select();
+            return null;
+          }
+        } catch (err) {
+          toast(err.message || '核对手机号失败，请重试', 'err');
+          return null;
+        }
         body.phone = phone;
       }
       body.code = code;

@@ -520,7 +520,7 @@
     if (!code) { flashCode(); hint('请先输入 6 位抽奖码，再点开始抽奖', true); $('code').focus(); return; }
     if (!state.lookup || state.lookupFor !== code) {
       // 先查一次，查完再决定要不要手机号
-      api('GET', '/api/activities/' + state.activity.id + '/codes/' + encodeURIComponent(code) + '/lookup', null, function (status, data) {
+      api('GET', '/api/activities/' + state.activity.id + '/codes/' + encodeURIComponent(code) + '/lookup?kiosk=1', null, function (status, data) {
         if (status !== 200 || !data) { flashCode(); hint('没有找到这枚抽奖码，请核对', true); return; }
         state.lookup = data;
         state.lookupFor = code;
@@ -540,11 +540,33 @@
       var phone = $('phone').value.replace(/\D/g, '');
       if (!phone) { hint('这枚码登记了手机号，请先填写', true); $('phone').focus(); return; }
       if (!/^1[3-9]\d{9}$/.test(phone)) { hint('手机号要 11 位', true); $('phone').focus(); return; }
+      // 先向服务器核对手机号：号码不一致就不让转盘转起来（避免"转完了才报错"）
+      if (state.busy) return;
+      state.busy = true;
+      api(
+        'GET',
+        '/api/activities/' + state.activity.id + '/codes/' + encodeURIComponent(code) + '/lookup?kiosk=1&phone=' + encodeURIComponent(phone),
+        null,
+        function (status, data) {
+          state.busy = false;
+          if (status !== 200 || !data) { hint('核对手机号失败，请重试', true); return; }
+          if (data.used) { hint('这枚码已经抽过了', true); return; }
+          if (data.phoneMatched === false) {
+            hint('手机号与这枚码登记的不一致，请核对后再抽', true);
+            $('phone').focus();
+            $('phone').select && $('phone').select();
+            return;
+          }
+          beginRoll();
+        },
+      );
+      return;
     }
     beginRoll();
   }
 
   function beginRoll() {
+    if (state.idleTimer) { clearTimeout(state.idleTimer); state.idleTimer = null; }
     setTyping(false);
     setResultMode(false);
     if (state.introTimer) { clearTimeout(state.introTimer); state.introTimer = null; }
@@ -576,7 +598,7 @@
     state.rolling = false;
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
     setBtn('揭晓中…', true, true);
-    var body = isRoster() ? { prizeId: state.prizeId } : { code: state.lastCode };
+    var body = isRoster() ? { prizeId: state.prizeId, kiosk: true } : { code: state.lastCode, kiosk: true };
     if (!isRoster() && state.lookup && state.lookup.needsPhone) body.phone = $('phone').value.replace(/\D/g, '');
     if (state.busy) return;
     state.busy = true;
@@ -620,12 +642,19 @@
         refreshFeed();
         // 开奖后留足时间拍照合影，再自动回宣传页；也提供「下一位」按钮立即继续
         setResultMode(true);
+        if (state.idleTimer) { clearTimeout(state.idleTimer); state.idleTimer = null; }
         if (state.introTimer) clearTimeout(state.introTimer);
         state.introTimer = setTimeout(showIntro, RESULT_HOLD_MS);
         return;
       }
       var msg = (data && data.error) || '开奖失败';
       hint(msg, true);
+      // 失败时把转盘清空：不能让停留的奖品名看着像"已经中奖"
+      $('circle').className = 'circle';
+      if (winImg) winImg.style.backgroundImage = '';
+      $('eyebrow').innerHTML = 'READY TO DRAW';
+      $('name').innerHTML = '等待开奖';
+      $('meta').innerHTML = '按下「开始抽奖」';
       if (data && (data.code === 'phone_required' || data.code === 'phone_mismatch')) {
         show('phone-field', true);
         $('phone').focus();

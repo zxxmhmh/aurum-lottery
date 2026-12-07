@@ -251,18 +251,27 @@ function buildSeed() {
 let saveTimer = null;
 let dirty = false;
 
-export function saveNow() {
+export function saveNow({ throwOnError = false } = {}) {
   clearTimeout(saveTimer);
   saveTimer = null;
-  dirty = false;
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = `${DB_PATH}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
     fs.renameSync(tmp, DB_PATH);
+    dirty = false;
+    return true;
   } catch (err) {
+    dirty = true;
     console.error('[db] 保存失败:', err.message);
+    if (throwOnError) throw err;
+    return false;
   }
+}
+
+/** 关键写入（开奖/发码/撤销）：必须落盘成功，否则抛错让调用方回滚 */
+export function persistNow() {
+  return saveNow({ throwOnError: true });
 }
 
 export function persist() {
@@ -346,7 +355,12 @@ export function loadDb() {
   } catch (err) {
     const backup = `${DB_PATH}.broken-${Date.now()}`;
     try { fs.copyFileSync(DB_PATH, backup); } catch { /* ignore */ }
-    console.error(`[db] 数据文件损坏，已备份到 ${backup}，重新生成演示数据:`, err.message);
+    console.error(`[db] 数据文件损坏（已备份到 ${backup}）:`, err.message);
+    if (process.env.LOTTERY_ALLOW_SEED !== '1') {
+      console.error('[db] 为免用演示数据覆盖真实业务，已停止启动。');
+      console.error('[db] 确认要重建演示数据，请用 LOTTERY_ALLOW_SEED=1 重新启动；否则从 data/backups 或 /srv/lottery-backups 恢复 db.json。');
+      process.exit(1);
+    }
     Object.assign(db, buildSeed());
     saveNow();
   }

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { db, persist, ROOT, backupNow } from './db.js';
+import { db, persist, persistNow, ROOT, backupNow } from './db.js';
 import {
   ALL_PERMISSIONS,
   PERMISSIONS,
@@ -490,28 +490,30 @@ def('PATCH', '/api/activities/:id', async (ctx) => {
   const activity = findActivity(ctx.params.id);
   const body = ctx.body;
 
-  if (body.name !== undefined || body.status !== undefined || body.mode !== undefined
-      || body.subtitle !== undefined || body.description !== undefined
-      || body.publicRedeem !== undefined || body.campuses !== undefined
-      || body.campusRequired !== undefined) {
+  const coreKeys = ['name', 'status', 'mode', 'subtitle', 'description', 'publicRedeem',
+    'campuses', 'campusRequired', 'nameRequired', 'phoneRequired'];
+  if (coreKeys.some((k) => body[k] !== undefined)) {
     requirePermission(user, 'activity.manage');
   }
   if (body.participantLimit !== undefined || body.missWeight !== undefined) {
     requirePermission(user, 'prize.manage');
   }
 
-  if (body.name !== undefined) activity.name = str(body.name, { max: 40, label: '活动名称' });
-  if (body.subtitle !== undefined) activity.subtitle = str(body.subtitle, { max: 60, label: '副标题', optional: true });
-  if (body.description !== undefined) activity.description = str(body.description, { max: 200, label: '活动说明', optional: true });
-  if (body.mode !== undefined) activity.mode = oneOf(body.mode, MODES.map((m) => m.key), '抽奖方式');
-  if (body.status !== undefined) activity.status = oneOf(body.status, ['draft', 'active', 'paused', 'ended'], '活动状态');
-  if (body.publicRedeem !== undefined) activity.publicRedeem = Boolean(body.publicRedeem);
-  if (body.participantLimit !== undefined) activity.participantLimit = int(body.participantLimit, { min: 0, max: 10000, label: '每人限抽次数' });
-  if (body.missWeight !== undefined) activity.missWeight = dec(body.missWeight, { min: 0, max: 10000, label: '谢谢参与权重' });
-  if (body.campuses !== undefined) activity.campuses = normalizeCampuses(body.campuses);
-  if (body.campusRequired !== undefined) activity.campusRequired = Boolean(body.campusRequired);
-  if (body.nameRequired !== undefined) activity.nameRequired = Boolean(body.nameRequired);
-  if (body.phoneRequired !== undefined) activity.phoneRequired = Boolean(body.phoneRequired);
+  // 先全部校验到 next，再一次性写回：避免"报错了但改了一半"
+  const next = {};
+  if (body.name !== undefined) next.name = str(body.name, { max: 40, label: '活动名称' });
+  if (body.subtitle !== undefined) next.subtitle = str(body.subtitle, { max: 60, label: '副标题', optional: true });
+  if (body.description !== undefined) next.description = str(body.description, { max: 200, label: '活动说明', optional: true });
+  if (body.mode !== undefined) next.mode = oneOf(body.mode, MODES.map((m) => m.key), '抽奖方式');
+  if (body.status !== undefined) next.status = oneOf(body.status, ['draft', 'active', 'paused', 'ended'], '活动状态');
+  if (body.publicRedeem !== undefined) next.publicRedeem = Boolean(body.publicRedeem);
+  if (body.participantLimit !== undefined) next.participantLimit = int(body.participantLimit, { min: 0, max: 10000, label: '每人限抽次数' });
+  if (body.missWeight !== undefined) next.missWeight = dec(body.missWeight, { min: 0, max: 10000, label: '谢谢参与权重' });
+  if (body.campuses !== undefined) next.campuses = normalizeCampuses(body.campuses);
+  if (body.campusRequired !== undefined) next.campusRequired = Boolean(body.campusRequired);
+  if (body.nameRequired !== undefined) next.nameRequired = Boolean(body.nameRequired);
+  if (body.phoneRequired !== undefined) next.phoneRequired = Boolean(body.phoneRequired);
+  Object.assign(activity, next);
 
   touch(activity);
   persist();
@@ -638,7 +640,7 @@ def('PUT', '/api/activities/:id/prizes', async (ctx) => {
     }
     if (matched) existing.delete(matched.id);
     if (matched) {
-      const prize = matched;
+      const prize = { ...matched };
       const previousQuota = prize.quota;
       const drawn = clamp(previousQuota - prize.remaining, 0, previousQuota);
       prize.name = data.name;
@@ -964,6 +966,7 @@ def('POST', '/api/activities/:id/codes/issue', async (ctx) => {
   requirePermission(user, 'draw.execute');
   const activity = findActivity(ctx.params.id);
   if (activity.mode !== 'code') throw badRequest('只有「抽奖码」活动可以发码');
+  if (ctx.body.channel === 'm' && !frontendsConfig().m.enabled) throw frontendClosed('m');
   if (activity.status === 'ended') throw new HttpError(409, '活动已结束，不能再发码', 'event_ended');
   if (!Array.isArray(activity.codes)) activity.codes = [];
 
@@ -1040,19 +1043,30 @@ def('GET', '/api/activities/:id/codes/issue-log', async (ctx) => {
 def('GET', '/api/activities/:id/codes/:code/lookup', async (ctx) => {
   const user = requireUser(ctx.req);
   requirePermission(user, 'draw.execute');
+  if (ctx.query?.get('kiosk') && !frontendsConfig().stageLite.enabled) {
+    throw frontendClosed('stageLite');
+  }
   const activity = findActivity(ctx.params.id);
   const raw = String(ctx.params.code || '').trim().toUpperCase();
   const entry = resolveCodeEntry(activity, raw);
   if (!entry) throw notFound('没有找到这枚抽奖码', 'code_not_found');
   const phone = String(entry.phone || '');
   const masked = phone.length === 11 ? `${phone.slice(0, 3)}****${phone.slice(-4)}` : '';
+  // 可选：带上 ?phone= 时顺带校验手机号，让大屏在开始转盘前就能拦下错误号码
+  const supplied = String(ctx.query?.get('phone') || '').replace(/\D/g, '');
+  const needsPhone = Boolean(entry.phone || entry.tail);
+  let phoneMatched = null;
+  if (supplied && needsPhone) {
+    phoneMatched = entry.phone ? supplied === entry.phone : supplied.slice(-4) === entry.tail;
+  }
   return {
     code: entry.code,
     used: Boolean(entry.used),
     holder: entry.holder || '',
     campus: entry.campus || '',
-    needsPhone: Boolean(entry.phone || entry.tail),
+    needsPhone,
     phoneMask: masked || (entry.tail ? `尾号 ${entry.tail}` : ''),
+    phoneMatched,
   };
 });
 
@@ -1086,13 +1100,13 @@ def('POST', '/api/activities/:id/codes/bind', async (ctx) => {  const user = req
   const free = activity.codes.filter((c) => !c.used && !c.holder);
   if (!free.length) throw new HttpError(409, '没有可绑定的空码了，请先生成新码', 'no_free_codes');
 
-  let bound = 0;
-  let cursor = 0;
+  // 两遍走：先把整份名单校验完，再统一写码，避免"报错了但前几条已经绑上"
+  const parsed = [];
+  const parsedKeys = new Set();
   let duplicated = 0;
   let line = 0;
   for (const entry of entries) {
     line += 1;
-    if (cursor >= free.length) break;
     const name = str(entry.name ?? '', { max: 20, label: `第 ${line} 位学员姓名`, optional: true });
     if (activity.nameRequired !== false && !name) {
       throw badRequest(`第 ${line} 位学员缺少姓名`, 'name_required');
@@ -1106,24 +1120,31 @@ def('POST', '/api/activities/:id/codes/bind', async (ctx) => {  const user = req
     if (activity.phoneRequired !== false && !phone) {
       throw badRequest(`第 ${line} 位学员缺少手机号`, 'phone_required');
     }
-
     const exists = name && activity.codes.find(
       (c) => c.holder === name && ((phone && c.phone === phone) || (phone && c.tail && c.tail === phone.slice(-4))),
     );
-    if (exists) {
+    const dupKey = `${name}|${phone}`;
+    if (exists || parsedKeys.has(dupKey)) {
       duplicated += 1;
       continue;
     }
+    parsedKeys.add(dupKey);
+    parsed.push({ name, phone, campus });
+  }
 
+  let bound = 0;
+  let cursor = 0;
+  for (const item of parsed) {
+    if (cursor >= free.length) break;
     const code = free[cursor];
     cursor += 1;
-    code.holder = name;
-    code.phone = phone;
+    code.holder = item.name;
+    code.phone = item.phone;
     delete code.tail;
-    code.campus = campus;
+    code.campus = item.campus;
     code.issuedAt = Date.now();
     code.issuedBy = user.name;
-    logIssue(activity, { code: code.code, name, phone, campus, by: user.name, channel: 'bind' });
+    logIssue(activity, { code: code.code, name: item.name, phone: item.phone, campus: item.campus, by: user.name, channel: 'bind' });
     bound += 1;
   }
 
@@ -1389,8 +1410,8 @@ def('POST', '/api/public/redeem', async (ctx) => {
   }
 
   const { activity, entry } = found;
-  // 码池里还没发出去的码：没人、没手机号，谁猜到谁就能开走 → 必须拦住
-  if (activity.phoneRequired !== false && !entry.phone && !entry.tail) {
+  // 码池里还没发出去的码（没有 holder）：谁猜到谁就能开走 → 必须拦住
+  if (!entry.holder) {
     noteRedeemFailure(ip);
     throw new HttpError(409, '这枚码还没有发放，请联系门店领取或开奖', 'code_unissued');
   }
@@ -1456,6 +1477,10 @@ def('POST', '/api/public/redeem', async (ctx) => {
 def('POST', '/api/activities/:id/draw', async (ctx) => {
   const user = requireUser(ctx.req);
   requirePermission(user, 'draw.execute');
+  // 大屏（/stage-lite）发起的开奖：后台把「广告机」关掉后必须一起失效，不能只是页面显示关闭
+  if (ctx.body && ctx.body.kiosk && !frontendsConfig().stageLite.enabled) {
+    throw frontendClosed('stageLite');
+  }
   const activity = findActivity(ctx.params.id);
   if (activity.status !== 'active') {
     throw new HttpError(409, activity.status === 'paused' ? '活动已暂停，无法抽奖' : '活动尚未开始或已结束', 'not_active');
@@ -1494,8 +1519,8 @@ def('POST', '/api/activities/:id/draw', async (ctx) => {
     code = resolveCodeEntry(activity, raw);
     if (!code) throw notFound('抽奖码不存在，请核对后再试', 'code_not_found');
     if (code.used) throw new HttpError(409, '该抽奖码已被使用', 'code_used');
-    // 还没发放的码（没登记手机号）先拦下，避免拿池子里猜来的码直接开奖
-    if (activity.phoneRequired !== false && !code.phone && !code.tail) {
+    // 还没发放的码先拦下（用 holder 判断，而不是看有没有手机号）
+    if (!code.holder) {
       throw new HttpError(409, '这枚码还没发放，请先在「收费即发码」里登记学员', 'code_unissued');
     }
     // 发码时登记过手机号的码：老师端开奖也要核对，防止开错人
@@ -1520,6 +1545,18 @@ def('POST', '/api/activities/:id/draw', async (ctx) => {
   }
 
   let remainingAfter = 0;
+  // 快照：万一落盘失败要原样回滚，不能出现"大屏宣布中奖、重启后记录消失"
+  const snap = {
+    prizeRemaining: prize ? prize.remaining : 0,
+    prizeDrawn: prize ? prize.drawn || 0 : 0,
+    codeUsed: code ? Boolean(code.used) : false,
+    codeUsedAt: code ? code.usedAt || 0 : 0,
+    winner,
+    winnerWon: winner ? Boolean(winner.won) : false,
+    winnerPrizeName: winner ? winner.prizeName : undefined,
+    winnerAt: winner ? winner.at : undefined,
+    records: db.records.slice(),
+  };
   if (prize) {
     prize.remaining = Math.max(0, prize.remaining - 1);
     prize.drawn = (prize.drawn || 0) + 1;
@@ -1551,7 +1588,29 @@ def('POST', '/api/activities/:id/draw', async (ctx) => {
 
   pushRecord(record);
   touch(activity);
-  persist();
+  try {
+    persistNow();
+  } catch (err) {
+    // 落盘失败：回滚全部状态，让大屏显示"失败"而不是假中奖
+    if (prize) {
+      prize.remaining = snap.prizeRemaining;
+      prize.drawn = snap.prizeDrawn;
+    }
+    if (code) {
+      code.used = snap.codeUsed;
+      code.usedAt = snap.codeUsedAt;
+    }
+    if (snap.winner) {
+      snap.winner.won = snap.winnerWon;
+      if (snap.winnerPrizeName === undefined) delete snap.winner.prizeName;
+      else snap.winner.prizeName = snap.winnerPrizeName;
+      if (snap.winnerAt === undefined) delete snap.winner.at;
+      else snap.winner.at = snap.winnerAt;
+    }
+    db.records = snap.records;
+    console.error('[draw] 保存失败，已回滚:', err.message);
+    throw new HttpError(500, '数据保存失败，本次开奖没有生效，请重试', 'save_failed');
+  }
 
   return {
     record,
@@ -1639,6 +1698,21 @@ def('DELETE', '/api/records/:id', async (ctx) => {
     if (code) {
       code.used = false;
       code.usedAt = 0;
+    }
+  }
+  // 名单抽奖：撤销记录要把名单里的「已中奖」标记一起还原，否则这个人永远抽不到了
+  if (activity && Array.isArray(activity.roster) && record.participant) {
+    const name = String(record.participant).trim();
+    const phone = String(record.phone || '').replace(/\D/g, '');
+    const same = (r) => String(r.name || '').trim() === name;
+    const withPhone = (r) => !phone || String(r.phone || '').replace(/\D/g, '') === phone;
+    const entry =
+      activity.roster.find((r) => r.won && same(r) && withPhone(r)) ||
+      activity.roster.find((r) => r.won && same(r));
+    if (entry) {
+      entry.won = false;
+      delete entry.prizeName;
+      delete entry.at;
     }
   }
   db.records = db.records.filter((r) => r.id !== record.id);

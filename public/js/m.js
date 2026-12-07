@@ -376,7 +376,7 @@ async function issueOnce(force) {
   try {
     const res = await api(`/activities/${activity.id}/codes/issue`, {
       method: 'POST',
-      body: { name, phone: rawPhone, campus, force: Boolean(force) },
+      body: { name, phone: rawPhone, campus, force: Boolean(force), channel: 'm' },
     });
     $('f-name').value = '';
     $('f-phone').value = '';
