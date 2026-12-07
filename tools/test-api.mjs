@@ -166,7 +166,7 @@ async function main() {
     prizes: [{ name: '码奖', level: '大奖', quota: 2, weight: 10 }],
   });
   const gen = await admin.req(`/activities/${codeId}/codes`, 'POST', { count: 5 });
-  ok('生成抽奖码', gen.status === 200 && gen.data.codes.length === 5);
+  ok('生成抽奖码受名额限制（5 个名额只发 2 枚码）', gen.status === 200 && gen.data.codes.length === 2 && gen.data.capped === true);
   ok('未发放的码开奖被拦下', (await admin.req(`/activities/${codeId}/draw`, 'POST', { code: gen.data.codes[0].code })).status === 409);
 
   const issued1 = await admin.req(`/activities/${codeId}/codes/issue`, 'POST', { name: '码测试甲', phone: '13800001111' });

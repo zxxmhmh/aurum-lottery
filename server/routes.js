@@ -687,11 +687,24 @@ def('POST', '/api/activities/:id/reset', async (ctx) => {
   }
   if (scope === 'all') {
     db.records = db.records.filter((r) => r.activityId !== activity.id);
+    // 完全重置＝从头再来：码回到未使用且未发放，发码记录与名单中奖标记一并清空
     if (Array.isArray(activity.codes)) {
       for (const code of activity.codes) {
         code.used = false;
         code.usedAt = 0;
+        delete code.holder;
+        delete code.phone;
+        delete code.tail;
+        delete code.campus;
+        delete code.issuedAt;
+        delete code.issuedBy;
       }
+    }
+    activity.issueLog = [];
+    for (const row of rosterOf(activity)) {
+      row.won = false;
+      delete row.prizeName;
+      delete row.at;
     }
   }
   activity.resetAt = Date.now();
@@ -867,10 +880,18 @@ def('POST', '/api/activities/:id/codes', async (ctx) => {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   // 4 位只有 104 万种组合，500 枚码时被猜中的概率约 1/2000；默认 6 位（10 亿种）更稳
   const bodyLength = Math.min(8, Math.max(4, Number(ctx.body.length) || 6));
+  // 名额上限：500 个名额就只能有 500 枚码
+  const quota = totalPrizeQuota(activity);
+  if (quota <= 0) throw badRequest('请先配置奖项名额，再生成抽奖码', 'no_prize_quota');
+  const room = Math.max(0, quota - activity.codes.length);
+  if (room <= 0) {
+    throw new HttpError(409, `名额只有 ${quota} 个，已有 ${activity.codes.length} 枚码，不能再生成`, 'code_quota_full');
+  }
+  const want = Math.min(count, room);
   const existing = new Set(activity.codes.map((c) => c.code));
   let added = 0;
   let guard = 0;
-  while (added < count && guard < count * 40) {
+  while (added < want && guard < want * 40) {
     guard += 1;
     let body = '';
     for (let i = 0; i < bodyLength; i += 1) body += alphabet[Math.floor(secureRandom() * alphabet.length)];
@@ -882,7 +903,7 @@ def('POST', '/api/activities/:id/codes', async (ctx) => {
   }
   touch(activity);
   persist();
-  return { added, codes: activity.codes.map((c) => ({ ...c })) };
+  return { added, capped: want < count, quota, codes: activity.codes.map((c) => ({ ...c })) };
 });
 
 // 重新发一批码：清掉旧码（活动上线前换成长码用）
@@ -895,7 +916,8 @@ def('POST', '/api/activities/:id/codes/regenerate', async (ctx) => {
   if (used > 0 && ctx.body.force !== true) {
     throw new HttpError(409, `已有 ${used} 枚码开过奖，重新发码会清空这些记录`, 'used_codes_exist');
   }
-  const count = Math.min(2000, Math.max(1, Number(ctx.body.count) || 500));
+  const regenQuota = totalPrizeQuota(activity);
+  const count = Math.min(regenQuota > 0 ? regenQuota : 2000, Math.max(1, Number(ctx.body.count) || 500));
   const length = Math.min(8, Math.max(4, Number(ctx.body.length) || 6));
   const prefix = String(ctx.body.prefix || activity.codePrefix || 'ZX')
     .toUpperCase()
@@ -917,6 +939,11 @@ def('POST', '/api/activities/:id/codes/regenerate', async (ctx) => {
   }
   if (used > 0) {
     db.records = db.records.filter((r) => r.activityId !== activity.id);
+  }
+  // 重新发一批码等于重来：名额也要还原，否则"记录清了名额没还"
+  for (const prize of activity.prizes) {
+    prize.remaining = prize.quota;
+    prize.drawn = 0;
   }
   activity.codePrefix = prefix;
   touch(activity);
@@ -1000,6 +1027,12 @@ def('POST', '/api/activities/:id/codes/issue', async (ctx) => {
     throw new HttpError(409, message, 'duplicate_partial');
   }
 
+  // 名额上限：已发码数不能超过奖品总名额
+  const quotaTotal = totalPrizeQuota(activity);
+  const alreadyIssued = issuedCount(activity);
+  if (quotaTotal > 0 && alreadyIssued >= quotaTotal) {
+    throw new HttpError(409, `名额共 ${quotaTotal} 个，已经全部发出，不能再发码`, 'quota_exhausted');
+  }
   const target = activity.codes.find((c) => !c.used && !c.holder);
   if (!target) throw new HttpError(409, '码已发完，请先补充生成', 'no_codes');
 
@@ -1132,10 +1165,17 @@ def('POST', '/api/activities/:id/codes/bind', async (ctx) => {  const user = req
     parsed.push({ name, phone, campus });
   }
 
+  const bindQuota = totalPrizeQuota(activity);
+  let bindRoom = bindQuota > 0 ? Math.max(0, bindQuota - issuedCount(activity)) : parsed.length;
+  if (bindQuota > 0 && bindRoom <= 0) {
+    throw new HttpError(409, `名额共 ${bindQuota} 个，已经全部发出，不能再绑定`, 'quota_exhausted');
+  }
   let bound = 0;
   let cursor = 0;
   for (const item of parsed) {
     if (cursor >= free.length) break;
+    if (bindRoom <= 0) break;
+    bindRoom -= 1;
     const code = free[cursor];
     cursor += 1;
     code.holder = item.name;
@@ -1231,6 +1271,14 @@ function resolveCodeEntry(activity, input) {
     const idx = c.code.indexOf('-');
     return idx >= 0 && c.code.slice(idx + 1) === bare;
   }) || null;
+}
+
+function totalPrizeQuota(activity) {
+  return (activity.prizes || []).reduce((sum, p) => sum + (p.quota || 0), 0);
+}
+
+function issuedCount(activity) {
+  return (activity.codes || []).filter((c) => c.holder).length;
 }
 
 function activityQuota(activity) {

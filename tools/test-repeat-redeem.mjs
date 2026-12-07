@@ -70,8 +70,9 @@ for (let i = 0; i < 10; i += 1) seq.push(await redeem(code));
 const all = [...burst, ...seq];
 const success = all.filter((s) => s === 200).length;
 const conflict = all.filter((s) => s === 409).length;
+const limited = all.filter((s) => s === 429).length;
 ok('40 次请求只成功 1 次', success === 1, `成功 ${success}`);
-ok('其余 39 次都是 409', conflict === 39, `409 ${conflict}`);
+ok('其余 39 次都被拒（409 已用过 / 429 限流）', conflict + limited === 39, `409 ${conflict} 429 ${limited}`);
 
 const rec = (await api(`/records?activityId=${act.id}&limit=50`)).data;
 ok('开奖记录只有 1 条', rec.total === 1, `记录 ${rec.total}`);
